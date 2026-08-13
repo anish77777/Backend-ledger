@@ -21,7 +21,6 @@ const accountSchema = new mongoose.Schema({
         required: [true, "Currency is required"],
         default: "INR",
     },
-
 }, { timestamps: true });
 
 // index to implement fast searching that uses binary search algorithm

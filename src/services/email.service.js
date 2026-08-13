@@ -49,4 +49,28 @@ const sendRegistrationEmail = async (userEmail, name) => {
     return sendEmail({ to: userEmail, subject, text, html });
 };
 
-export default { sendEmail, sendRegistrationEmail };
+async function sendTransactionEmail(userEmail, name,amount,toAccount) {
+    const subject = `Backend Ledger - Transaction : ${amount}`;
+    const text = `Hello ${name},\n\nYour transaction has been  from your account.\n\nRegards,\nBackend Ledger Team`;
+    const html = `
+        <h1>Backend Ledger</h1>
+        <p>Hello ${name},</p>
+        <p>Your transaction has been  from your account. Amount:${amount} to ${toAccount}</p>
+        <p>Regards,<br>Backend Ledger Team</p>
+    `;
+
+    return sendEmail({ to: userEmail, subject, text, html });
+}
+async function sendTransactionFailureEmail(userEmail, name,toAccount, amount,) {
+    const subject = `Backend Ledger - Transaction  : ${amount} Failed`;
+    const text = `Hello ${name},\n\nYour transaction has been  from your account. Amount:${amount} to ${toAccount} has been failed. Try again later.\n\nRegards,\nBackend Ledger Team`;
+    const html = `
+        <h1>Backend Ledger</h1>
+        <p>Hello ${name},</p>
+        <p>Your transaction has been  from your account. Amount:${amount} to ${toAccount} has been failed. Try again later.</p>
+        <p>Regards,<br>Backend Ledger Team</p>
+    `;
+
+    return sendEmail({ to: userEmail, subject, text, html });
+}
+export default { sendEmail, sendRegistrationEmail, sendTransactionEmail, sendTransactionFailureEmail };

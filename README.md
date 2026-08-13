@@ -12,20 +12,24 @@ flowchart TD
     B --> C[Load .env with dotenv]
     C --> D[Connect to MongoDB]
     D --> E[Create Express app]
-    E --> F[Parse JSON bodies]
-    F --> G[Mount /api/auth routes]
-    G --> H[Authentication controllers]
-    H --> I[User model]
-    I --> J[(MongoDB)]
+    E --> F[JSON and cookie middleware]
+    F --> G[/api/auth]
+    F --> H[/api/account]
+    G --> J[User model]
+    H --> K[Auth middleware]
+    K --> L[Account controller]
+    L --> N[Account model]
+    J --> Q[(MongoDB)]
+    N --> Q
 ```
 
 1. `server.js` loads environment variables and starts the database connection.
-2. `src/app.js` creates the Express app and enables JSON request parsing.
-3. Authentication routes are mounted at `/api/auth`.
-4. Controllers validate requests and use the Mongoose user model.
-5. The model validates user data and hashes new or changed passwords.
-6. Successful registration and login create a one-day JWT.
-7. The JWT is returned in the JSON response and set as an HTTP-only cookie.
+2. `src/app.js` enables JSON and cookie parsing and mounts the API routes.
+3. Registration and login use the user model and issue a one-day JWT cookie.
+4. Account routes use authentication middleware to set `req.user`.
+5. The account controller creates accounts with schema defaults when optional
+   values are omitted.
+6. The transaction and ledger flow documented below is the next planned stage.
 
 ## Project Structure
 
@@ -39,12 +43,19 @@ Backend Ledger/
 |   |-- controllers/
 |   |   |-- account.controller.js
 |   |   `-- auth.controller.js
+|   |-- middleware/
+|   |   `-- authmiddleware.js
 |   |-- models/
 |   |   |-- account.model.js
+|   |   |-- ledger.model.js
+|   |   |-- transaction.model.js
 |   |   `-- user.model.js
 |   `-- routes/
 |       |-- account.routes.js
 |       `-- auth.routes.js
+|-- docs/
+|   `-- images/
+|       `-- transfer-ledger-flow.png
 |-- .env
 |-- .gitignore
 |-- package.json
@@ -152,6 +163,323 @@ const accountModel = mongoose.model("Account", accountSchema);
 
 export default accountModel;
 ```
+
+### Why the Account Index Exists
+
+```js
+accountSchema.index({ user: 1, status: 1 });
+```
+
+This compound index supports queries such as "find all active accounts owned by
+this user" without scanning the entire account collection. The first index
+field is `user`, so queries should normally include `user`. This index improves
+lookup speed; it does not calculate balance and it does not prevent a user from
+having multiple accounts.
+
+## Account API
+
+### Create an Account
+
+`POST /api/account`
+
+This route is protected by `authenticateUser`. Log in first so Postman stores
+the HTTP-only `token` cookie. The middleware verifies the JWT, loads the user,
+and sets `req.user` before the controller runs.
+
+An empty request body uses the schema defaults:
+
+```json
+{}
+```
+
+```json
+{
+  "status": "Active",
+  "currency": "INR"
+}
+```
+
+The client may provide values directly:
+
+```json
+{
+  "status": "Active",
+  "currency": "USD"
+}
+```
+
+The account always belongs to the authenticated user; a client cannot choose a
+different user ID.
+
+```js
+const { status, currency } = req.body;
+
+const account = await accountModel.create({
+    user: req.user._id,
+    status,
+    currency,
+});
+```
+
+New accounts start with a ledger-derived balance of zero because they have no
+credit or debit entries yet.
+
+## Planned Transaction and Ledger Flow
+
+The intended transfer endpoint is:
+
+`POST /api/transactions/transfer`
+
+![Ten-step transfer transaction process](docs/images/transaction-10-step-flow.png)
+
+Example body:
+
+```json
+{
+  "fromAccount": "USER_A_ACCOUNT_ID",
+  "toAccount": "USER_B_ACCOUNT_ID",
+  "amount": 100,
+  "idempotencyKey": "xyz"
+}
+```
+
+### Transaction Model: One Record for the Transfer
+
+The transaction collection stores the overall transfer request and its
+lifecycle. It answers: who sent money, who received it, how much was requested,
+whether processing finished, and whether the same request was already handled.
+
+| Field | Purpose |
+| --- | --- |
+| `fromAccount` | Account sending the money (User A) |
+| `toAccount` | Account receiving the money (User B) |
+| `amount` | Transfer amount, such as `100` |
+| `status` | Starts as `Pending`, then becomes `Completed` or `Failed` |
+| `idempotencyKey` | Unique request key such as `xyz`; prevents duplicate transfers on retry |
+| `createdAt`, `updatedAt` | Mongoose timestamps for the transfer lifecycle |
+
+For the example request, the transaction document represents:
+
+```json
+{
+  "fromAccount": "USER_A_ACCOUNT_ID",
+  "toAccount": "USER_B_ACCOUNT_ID",
+  "amount": 100,
+  "status": "Pending",
+  "idempotencyKey": "xyz"
+}
+```
+
+Create this transaction record in the transfer controller or transfer service,
+inside the same MongoDB database transaction used to write the ledger entries.
+The transaction document tracks the business operation; it is not an account
+balance and it does not replace the ledger.
+
+### Ledger Model: Incoming and Outgoing Entries
+
+`src/models/ledger.model.js` stores the financial effect on each individual
+account. One transfer creates two entries linked to the same transaction ID:
+
+| Account view | Entry type | Amount | Balance effect | Meaning |
+| --- | --- | ---: | ---: | --- |
+| User A | `Debit` | `100` | `-100` | Outgoing money |
+| User B | `Credit` | `100` | `+100` | Incoming money |
+
+The current ledger fields are:
+
+```js
+{
+    account: ObjectId,     // account affected by the entry
+    transaction: ObjectId, // links the entry to transaction.model.js
+    amount: 100,           // stored as a positive amount
+    type: "Credit" | "Debit"
+}
+```
+
+The ledger uses `ref: "transaction"` because the current transaction model is
+registered as `mongoose.model("transaction", transactionSchema)`. The `ref`
+value must exactly match the registered Mongoose model name.
+
+Example documents for one transfer:
+
+```json
+[
+  {
+    "transaction": "TRANSACTION_ID",
+    "account": "USER_A_ACCOUNT_ID",
+    "type": "Debit",
+    "amount": 100
+  },
+  {
+    "transaction": "TRANSACTION_ID",
+    "account": "USER_B_ACCOUNT_ID",
+    "type": "Credit",
+    "amount": 100
+  }
+]
+```
+
+The outgoing and incoming entries must be created together. If the debit works
+but the credit fails, the entire MongoDB database transaction must roll back.
+This prevents money from disappearing or being created accidentally.
+
+### Immutable, Append-Only Ledger
+
+The `account`, `transaction`, `amount`, and `type` fields use
+`immutable: true`. After an entry is created, these financial facts must not be
+changed. Without immutability, code could turn a `Debit` into a `Credit`, change
+`100` to `1`, or move an entry to another account and silently rewrite history.
+
+```js
+account:     { /* ... */ immutable: true },
+transaction: { /* ... */ immutable: true },
+amount:      { /* ... */ immutable: true },
+type:        { /* ... */ immutable: true }
+```
+
+The intended lifecycle is append-only:
+
+```text
+Create ledger entry  -> allowed
+Update ledger entry  -> blocked
+Replace ledger entry -> blocked
+Delete ledger entry  -> blocked
+Correction needed    -> create a new reversing entry
+```
+
+For example, never edit an incorrect `Debit 100`. Create a compensating
+`Credit 100`, link the correction through the appropriate transaction record,
+and then create the correct entry. This keeps the complete audit history.
+
+Important: the current `pre("save")` hook throws for both new and existing
+documents, so it also prevents the first creation of a ledger entry. To keep
+the ledger append-only, allow the initial insert and block update, replacement,
+and deletion operations. Also remember that `immutable: true` is a Mongoose
+application rule; database permissions are still needed if other applications
+can write directly to MongoDB.
+
+The compound unique index adds another protection:
+
+```js
+ledgerSchema.index({ account: 1, transaction: 1 }, { unique: true });
+```
+
+It allows only one entry for a particular account in a particular transaction.
+Because User A and User B have different account IDs, the same transaction can
+still have one outgoing entry and one incoming entry.
+
+```text
+Transaction document = status and transfer details
+Ledger entries       = actual movement into and out of accounts
+```
+
+### Transfer Steps
+
+The transfer controller or service follows this ten-step process:
+
+1. **Validate the request.** Confirm that `fromAccount`, `toAccount`, `amount`,
+   and `idempotencyKey` exist, have valid types, and that the authenticated user
+   owns the sender account. Also confirm the accounts are different, active,
+   and use the same currency.
+2. **Check idempotency.** Search for a transaction with the unique key `xyz`.
+   If the same request was already handled, return the existing result instead
+   of transferring money again. Reject the key if it is reused with different
+   transfer details.
+3. **Verify that the amount is positive.** Reject zero, negative, `NaN`, or
+   otherwise invalid amounts.
+4. **Calculate the sender balance from the ledger.** Query the ledger on demand
+   and calculate `total credits - total debits`. Do not read or change a
+   hardcoded balance field.
+5. **Check sufficient funds and create the transaction.** Reject the request if
+   User A's calculated balance is less than the transfer amount. Otherwise,
+   create the transaction document with status `Pending`.
+6. **Create the sender debit entry.** Inside an atomic MongoDB transaction,
+   append User A's immutable `Debit` entry for `100`. This ledger entry is the
+   outgoing balance effect; no account balance property is directly reduced.
+7. **Create the receiver credit entry.** In the same MongoDB transaction,
+   append User B's immutable `Credit` entry for `100`. This is the incoming
+   balance effect, linked to the same transaction ID.
+8. **Mark the transaction completed.** Change only the transaction lifecycle
+   status from `Pending` to `Completed`. The immutable ledger entries remain
+   unchanged.
+9. **Commit the MongoDB session.** Commit the debit, credit, and completion
+   together. If any database operation fails, abort the session and roll back
+   every ledger change so a one-sided transfer cannot remain.
+10. **Send an email or notification after commit.** Notify both users only after
+    the database confirms success. Notification failure must not reverse or
+    repeat an already committed financial transfer; it should be retried
+    separately.
+
+Steps 6–9 form the atomic financial unit:
+
+```text
+Begin MongoDB transaction
+  -> append sender Debit
+  -> append receiver Credit
+  -> mark transaction Completed
+Commit
+```
+
+Email and notification work deliberately stays outside the database
+transaction. External network calls are slow and cannot be rolled back by
+MongoDB. In a production system, an outbox record committed with the transfer
+can make step 10 reliable without risking a duplicate transfer.
+
+The two entries must balance:
+
+```text
+User A debit:  -100
+User B credit: +100
+Total:            0
+```
+
+### Why Balance Is Not Hardcoded
+
+The ledger is the source of truth:
+
+```text
+balance = total credits - total debits
+```
+
+A hardcoded balance has no complete audit trail and can drift when requests are
+retried, a process fails halfway, or concurrent transfers occur. A cached
+balance can be added later for performance, but it must be updated atomically
+with the ledger and must always be rebuildable from ledger entries.
+
+The planned balance endpoint is:
+
+`GET /api/transactions/accounts/:accountId/balance`
+
+### Why the Transaction Indexes Exist
+
+```js
+transactionSchema.index({ idempotencyKey: 1 }, { unique: true });
+transactionSchema.index({ fromAccount: 1 });
+transactionSchema.index({ toAccount: 1 });
+```
+
+- The unique idempotency-key index prevents two transactions from using the
+  same key, even when identical HTTP requests arrive together.
+- The `fromAccount` index speeds up sent-transaction history ordered newest
+  first.
+- The `toAccount` index speeds up received-transaction history ordered newest
+  first.
+
+### Why the Ledger Index Exists
+
+```js
+ledgerSchema.index({ account: 1, transaction: 1 }, { unique: true });
+```
+
+- It prevents the same account from receiving two ledger entries for one
+  transaction.
+- It supports looking up an account's entry for a particular transaction.
+- It still permits the normal pair because the sender and receiver use
+  different account IDs.
+
+MongoDB multi-document transactions require a replica set. Use MongoDB Atlas or
+run local MongoDB as a replica set; a standalone local MongoDB server cannot
+execute this planned atomic transfer flow.
 
 ## Authentication API
 
