@@ -16,10 +16,10 @@ const transactionSchema = new mongoose.Schema({
     status: {
         type: String,
         enum: {
-            values: ["Pending", "Completed", "Failed"],
+            values: ["PENDING", "COMPLETED", "FAILED","REVERSED"],
             message: "{VALUE} is not a valid status"
         },
-        default: "Pending",
+        default: "PENDING",
     },
     amount:{
         type: Number,

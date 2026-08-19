@@ -1,6 +1,6 @@
 import userModel from "../models/user.model.js";
 import jwt from "jsonwebtoken";
-import emailService from "../services/email.service.js";
+import {sendRegistrationEmail} from "../services/email.service.js";
 
 
 //Register User Controller
@@ -38,7 +38,7 @@ const userRegisterController = async (req, res) => {
             token
         });
         // send registration email without blocking the response (fire and forget)
-        emailService.sendRegistrationEmail(user.email, user.name).catch((error) => {
+        sendRegistrationEmail(user.email, user.name).catch((error) => {
             console.error("Registration email failed:", error.message);
         });
     } catch (error) {

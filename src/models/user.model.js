@@ -28,6 +28,12 @@ const userSchema = new mongoose.Schema({
         // select: false means password will not be returned by default when querying the database
         // for security purposes
     },
+    isSystemUser: {
+        type: Boolean,
+        default: false,
+        immutable:true,
+        select: false,
+    },
     
 }, {timestamps: true,});
 // timestamp: true means the createdAt and updatedAt fields will be automatically added to the database

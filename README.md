@@ -69,8 +69,65 @@ Backend Ledger/
 | `name` | Required |
 | `email` | Required, unique, trimmed, lowercased, and validated |
 | `password` | Required, minimum 6 characters, hidden from queries by default |
+| `isSystemUser` | Hidden immutable boolean; defaults to `false` and identifies trusted system users |
 | `createdAt` | Added automatically by Mongoose timestamps |
 | `updatedAt` | Updated automatically by Mongoose timestamps |
+
+### Why System Middleware Explicitly Selects `isSystemUser`
+
+The `isSystemUser` field uses `select: false`, so ordinary user queries do not
+return this privileged authorization flag by default. This reduces accidental
+exposure in API responses and prevents unrelated application code from relying
+on a security-sensitive field it did not request.
+
+System-only middleware needs the flag to make an authorization decision, so it
+opts in explicitly:
+
+```js
+const user = await User.findById(decodedToken.id).select("+isSystemUser");
+```
+
+The leading `+` overrides the schema's `select: false` for this query only. It
+does not change the schema or expose `isSystemUser` in later queries.
+
+Selecting the field is only the data-loading step. The middleware must also
+verify the value before calling `next()`:
+
+```js
+if (!user || !user.isSystemUser) {
+    return res.status(403).json({
+        success: false,
+        message: "Forbidden: system-user access required",
+    });
+}
+
+req.user = user;
+next();
+```
+
+Authentication and system authorization therefore have separate jobs:
+
+```text
+Verify JWT and load user       -> confirms who sent the request
+Select +isSystemUser           -> loads the normally hidden privilege flag
+Check user.isSystemUser        -> authorizes the system-only operation
+Call next()                    -> continues only after both checks pass
+```
+
+The current `authSystemUserMiddleware` explicitly selects and checks the field.
+A normal authenticated user receives a `401` response, while a system user is
+attached to `req.user` and allowed to continue to the protected handler.
+
+For now, the application does not create or promote system users
+programmatically. After creating a normal user, the developer manually changes
+that user's `isSystemUser` value to `true` in MongoDB Compass. This is a
+temporary development workflow; there is currently no public API endpoint for
+granting system-user access.
+
+The registration and profile APIs must not accept `isSystemUser` from request
+data. Otherwise, a client could grant itself privileged access. A future
+programmatic provisioning flow should be restricted to a trusted administrator
+or an internal deployment process and should record an audit trail.
 
 ### Password Middleware
 
@@ -176,6 +233,300 @@ field is `user`, so queries should normally include `user`. This index improves
 lookup speed; it does not calculate balance and it does not prevent a user from
 having multiple accounts.
 
+### Account Instance and `getBalance()` Flow
+
+`fromAccount` is the account ID received in the transfer request:
+
+```json
+{
+  "fromAccount": "ACCOUNT_ID_FOR_USER_A"
+}
+```
+
+The controller uses that value to load one Account document:
+
+```js
+const { fromAccount } = req.body;
+const account = await accountModel.findById(fromAccount);
+
+if (!account) {
+    throw new Error("Sender account not found");
+}
+
+const balance = await account.getBalance();
+```
+
+`findById(fromAccount)` is equivalent to:
+
+```js
+accountModel.findOne({ _id: fromAccount });
+```
+
+The names have different roles:
+
+```text
+fromAccount  = request variable containing the account ID
+account._id  = _id field on the Account document returned by Mongoose
+this._id     = the same document ID while an Account instance method is running
+```
+
+Mongoose attaches methods defined in `accountSchema.methods` to every Account
+document it returns. This is similar to an ordinary JavaScript class:
+
+```js
+class Account {
+    constructor(id) {
+        this._id = id;
+    }
+
+    async getBalance() {
+        // `this` is the Account object before `.getBalance()`.
+        return this._id;
+    }
+}
+```
+
+Therefore, when this code runs:
+
+```js
+const account = await accountModel.findById(fromAccount);
+const balance = await account.getBalance();
+```
+
+JavaScript automatically makes `account` the value of `this` during the method
+call:
+
+```text
+account.getBalance()
+^^^^^^^
+  this
+
+Inside getBalance():
+this === account
+this._id === account._id
+```
+
+The ID is not manually passed into `getBalance()`. The calling Account object
+already contains `_id`, and the object before the dot becomes `this`.
+
+### How `this._id` Selects Ledger Entries
+
+The instance method uses the current account's ID to select only its ledger
+entries:
+
+```js
+accountSchema.methods.getBalance = async function () {
+    const balanceData = await ledgerModel.aggregate([
+        {
+            $match: {
+                account: this._id,
+            },
+        },
+        {
+            $group: {
+                _id: null,
+                credits: {
+                    $sum: {
+                        $cond: [{ $eq: ["$type", "CREDIT"] }, "$amount", 0],
+                    },
+                },
+                debits: {
+                    $sum: {
+                        $cond: [{ $eq: ["$type", "DEBIT"] }, "$amount", 0],
+                    },
+                },
+            },
+        },
+    ]);
+
+    if (balanceData.length === 0) {
+        return 0;
+    }
+
+    return balanceData[0].credits - balanceData[0].debits;
+};
+```
+
+For example, calling `userAAccount.getBalance()` makes
+`this._id = userAAccount._id`. The `$match` stage then excludes entries for all
+other accounts. The `$group` stage totals User A's credits and debits, and the
+method returns:
+
+```text
+balance = credits - debits
+```
+
+### Understanding the Aggregation Pipeline
+
+`aggregate()` processes ledger documents through ordered stages. The output of
+one stage becomes the input of the next stage:
+
+```text
+All ledger entries
+       |
+       v
+$match: keep entries for this account
+       |
+       v
+$group: calculate total credits and total debits
+       |
+       v
+Return: total credits - total debits
+```
+
+Assume the ledger contains:
+
+```json
+[
+  { "account": "A", "type": "CREDIT", "amount": 500 },
+  { "account": "A", "type": "DEBIT",  "amount": 100 },
+  { "account": "B", "type": "CREDIT", "amount": 900 }
+]
+```
+
+#### Stage 1: `$match`
+
+```js
+{
+    $match: {
+        account: this._id,
+    },
+}
+```
+
+`$match` works like a filter. When `this._id` is account A, the entry belonging
+to account B is removed. Only these documents move to the next stage:
+
+```json
+[
+  { "account": "A", "type": "CREDIT", "amount": 500 },
+  { "account": "A", "type": "DEBIT",  "amount": 100 }
+]
+```
+
+#### Stage 2: `$group`
+
+```js
+{
+    $group: {
+        _id: null,
+        totalCredit: {
+            $sum: {
+                $cond: [
+                    { $eq: ["$type", "CREDIT"] },
+                    "$amount",
+                    0,
+                ],
+            },
+        },
+        totalDebit: {
+            $sum: {
+                $cond: [
+                    { $eq: ["$type", "DEBIT"] },
+                    "$amount",
+                    0,
+                ],
+            },
+        },
+    },
+}
+```
+
+`$group` combines multiple documents and calculates accumulated values.
+`_id: null` means all documents received from `$match` are placed into one
+group. This is appropriate because `$match` already selected one account and
+the method needs one balance result.
+
+The operators inside `$group` have these roles:
+
+- `$eq: ["$type", "CREDIT"]` checks whether the entry's `type` equals
+  `CREDIT`. The `$` in `$type` means "read the `type` field from the current
+  document."
+- `$cond` is MongoDB's if/then/else expression. Its array is
+  `[condition, valueWhenTrue, valueWhenFalse]`.
+- For a credit entry, `$cond` returns `$amount`; otherwise it returns `0`.
+- The debit expression does the same check for `DEBIT`.
+- `$sum` adds every value returned by `$cond`.
+
+For the example entries, MongoDB evaluates:
+
+```text
+totalCredit = 500 + 0 = 500
+totalDebit  =   0 + 100 = 100
+```
+
+The `$group` output is an array containing one result:
+
+```json
+[
+  {
+    "_id": null,
+    "totalCredit": 500,
+    "totalDebit": 100
+  }
+]
+```
+
+#### Optional Stage 3: `$project`
+
+`$project` reshapes the result and can calculate the final balance inside
+MongoDB:
+
+```js
+{
+    $project: {
+        _id: 0,
+        balance: {
+            $subtract: ["$totalCredit", "$totalDebit"],
+        },
+    },
+}
+```
+
+- `_id: 0` removes the grouping `_id` from the output.
+- `$subtract` calculates `totalCredit - totalDebit`.
+
+The projected result becomes:
+
+```json
+[
+  { "balance": 400 }
+]
+```
+
+Because aggregation always returns an array, the method reads its first result.
+Optional chaining and nullish coalescing safely return zero when a new account
+has no ledger entries:
+
+```js
+return balanceData[0]?.balance ?? 0;
+```
+
+Finally, `await` receives the value returned by the async instance method:
+
+```js
+const senderBalance = await fromUserAccountDoc.getBalance();
+// senderBalance is 400
+```
+
+Without a `return` inside `getBalance()`, the async method resolves to
+`undefined`, so `senderBalance` would also be `undefined`.
+
+Use normal `function` syntax for an instance method because Mongoose binds the
+document to `this`. An arrow function would not receive the Account document as
+its own `this`:
+
+```js
+// Correct
+accountSchema.methods.getBalance = async function () {};
+
+// Incorrect for document `this`
+accountSchema.methods.getBalance = async () => {};
+```
+
+The Account model must also import `ledgerModel` before this method can query
+the ledger. This section documents the flow only; it does not modify the model.
+
 ## Account API
 
 ### Create an Account
@@ -224,11 +575,20 @@ const account = await accountModel.create({
 New accounts start with a ledger-derived balance of zero because they have no
 credit or debit entries yet.
 
-## Planned Transaction and Ledger Flow
+## Transaction and Ledger Flow
 
-The intended transfer endpoint is:
+The authenticated transfer route is mounted at:
 
-`POST /api/transactions/transfer`
+`POST /api/transaction`
+
+The transfer controllers are currently under development. They contain the main
+ledger flow, but error rollback/session cleanup, idempotency handling, and
+same-sender concurrency protection still need to be completed before they
+should be treated as production-ready. The controller also needs to import
+Mongoose before calling `mongoose.startSession()`.
+
+The current balance method must update its type comparisons to the uppercase
+`CREDIT`/`DEBIT` enum before transfers can calculate existing balances correctly.
 
 ![Ten-step transfer transaction process](docs/images/transaction-10-step-flow.png)
 
@@ -243,6 +603,46 @@ Example body:
 }
 ```
 
+### Initial Funding API
+
+`POST /api/transaction/system/initial-funding`
+
+This route uses `authSystemUserMiddleware`, so the request must contain a valid
+JWT cookie for a user whose hidden `isSystemUser` flag is `true`.
+
+Example body:
+
+```json
+{
+  "toAccount": "USER_ACCOUNT_ID",
+  "amount": 1000,
+  "idempotencyKey": "initial-funding-USER_ACCOUNT_ID-001"
+}
+```
+
+The current controller:
+
+1. Requires `toAccount`, `amount`, and `idempotencyKey`.
+2. Loads the destination account.
+3. Tries to load the system funding account.
+4. Starts a MongoDB session and transaction.
+5. Creates a `PENDING` transaction from the system account to the destination.
+6. Appends a `DEBIT` entry for the system account and a `CREDIT` entry for the
+   destination account.
+7. Changes the transaction status to `COMPLETED` and commits the session.
+
+The system user and system account are different records. `req.user.id` is the
+authenticated User document ID, but the current controller searches for an
+Account whose `_id` equals that User ID. Unless those IDs were deliberately made
+the same, the system account lookup will fail. The controller should instead
+find the system account by its `user` reference (and, when relevant, currency),
+or store an explicit system-account ID in trusted configuration.
+
+The endpoint does not yet check whether its `idempotencyKey` already exists,
+validate that `amount` is positive, abort/end the session on failure, or protect
+against concurrent duplicate funding. These safeguards are required before
+production use.
+
 ### Transaction Model: One Record for the Transfer
 
 The transaction collection stores the overall transfer request and its
@@ -254,7 +654,7 @@ whether processing finished, and whether the same request was already handled.
 | `fromAccount` | Account sending the money (User A) |
 | `toAccount` | Account receiving the money (User B) |
 | `amount` | Transfer amount, such as `100` |
-| `status` | Starts as `Pending`, then becomes `Completed` or `Failed` |
+| `status` | Starts as `PENDING`, then becomes `COMPLETED`, `FAILED`, or `REVERSED` |
 | `idempotencyKey` | Unique request key such as `xyz`; prevents duplicate transfers on retry |
 | `createdAt`, `updatedAt` | Mongoose timestamps for the transfer lifecycle |
 
@@ -265,7 +665,7 @@ For the example request, the transaction document represents:
   "fromAccount": "USER_A_ACCOUNT_ID",
   "toAccount": "USER_B_ACCOUNT_ID",
   "amount": 100,
-  "status": "Pending",
+  "status": "PENDING",
   "idempotencyKey": "xyz"
 }
 ```
@@ -282,8 +682,8 @@ account. One transfer creates two entries linked to the same transaction ID:
 
 | Account view | Entry type | Amount | Balance effect | Meaning |
 | --- | --- | ---: | ---: | --- |
-| User A | `Debit` | `100` | `-100` | Outgoing money |
-| User B | `Credit` | `100` | `+100` | Incoming money |
+| User A | `DEBIT` | `100` | `-100` | Outgoing money |
+| User B | `CREDIT` | `100` | `+100` | Incoming money |
 
 The current ledger fields are:
 
@@ -292,7 +692,7 @@ The current ledger fields are:
     account: ObjectId,     // account affected by the entry
     transaction: ObjectId, // links the entry to transaction.model.js
     amount: 100,           // stored as a positive amount
-    type: "Credit" | "Debit"
+    type: "CREDIT" | "DEBIT"
 }
 ```
 
@@ -307,13 +707,13 @@ Example documents for one transfer:
   {
     "transaction": "TRANSACTION_ID",
     "account": "USER_A_ACCOUNT_ID",
-    "type": "Debit",
+    "type": "DEBIT",
     "amount": 100
   },
   {
     "transaction": "TRANSACTION_ID",
     "account": "USER_B_ACCOUNT_ID",
-    "type": "Credit",
+    "type": "CREDIT",
     "amount": 100
   }
 ]
@@ -323,11 +723,130 @@ The outgoing and incoming entries must be created together. If the debit works
 but the credit fails, the entire MongoDB database transaction must roll back.
 This prevents money from disappearing or being created accidentally.
 
+### Creating Ledger Entries: `new + save()` or `create()`
+
+Both approaches insert a ledger document, but they express the steps
+differently.
+
+#### Option 1: Construct a document and save it
+
+```js
+const debitLedgerEntry = new ledgerModel({
+    account: fromAccount,
+    transaction: transaction._id,
+    amount,
+    type: "DEBIT",
+});
+
+await debitLedgerEntry.save({ session });
+```
+
+`new ledgerModel()` runs synchronously and creates a Mongoose document in
+memory. It does not contact MongoDB, so it does not need `await`. The asynchronous
+`.save()` operation validates and inserts that document into MongoDB:
+
+```text
+new ledgerModel(data)       -> document exists only in application memory
+document.save({ session })  -> document is written inside the transaction
+```
+
+The variable name must remain consistent. If the document is declared as:
+
+```js
+const debitLedgerEntry = new ledgerModel(data);
+```
+
+save that same variable:
+
+```js
+await debitLedgerEntry.save({ session }); // correct
+await debitLedger.save({ session });      // wrong variable
+```
+
+#### Option 2: Create and save in one call
+
+`create()` constructs and saves documents in one asynchronous operation:
+
+```js
+const [debitLedgerEntry, creditLedgerEntry] = await ledgerModel.create(
+    [
+        {
+            account: fromAccount,
+            transaction: transaction._id,
+            amount,
+            type: "DEBIT",
+        },
+        {
+            account: toAccount,
+            transaction: transaction._id,
+            amount,
+            type: "CREDIT",
+        },
+    ],
+    { session }
+);
+```
+
+The array form allows both entries to receive the same session. The debit and
+credit then belong to the same atomic MongoDB transaction.
+
+`create()` itself does not provide rollback and does not automatically delete a
+document when a later operation fails. Without a session, the document is saved
+permanently unless application code explicitly removes it:
+
+```text
+create() without a session
+  -> document is saved immediately
+  -> a later failure does not delete it
+
+create() with the shared session
+  -> write participates in the MongoDB transaction
+  -> commitTransaction() keeps it
+  -> abortTransaction() rolls it back
+```
+
+For rollback to work, every related write must receive the same session and the
+error path must explicitly abort the transaction:
+
+```js
+try {
+    session.startTransaction();
+
+    const [transaction] = await transactionModel.create([data], { session });
+    await ledgerModel.create([debitData], { session });
+    await ledgerModel.create([creditData], { session });
+
+    await session.commitTransaction();
+} catch (error) {
+    await session.abortTransaction();
+    throw error;
+} finally {
+    await session.endSession();
+}
+```
+
+Conceptually, `create()` performs:
+
+```text
+new ledgerModel(data)
+        +
+save({ session })
+```
+
+The current ledger enum is case-sensitive:
+
+```js
+values: ["CREDIT", "DEBIT"]
+```
+
+The enum is case-sensitive, so controller writes and balance aggregation
+conditions must use `"DEBIT"` and `"CREDIT"` exactly.
+
 ### Immutable, Append-Only Ledger
 
 The `account`, `transaction`, `amount`, and `type` fields use
 `immutable: true`. After an entry is created, these financial facts must not be
-changed. Without immutability, code could turn a `Debit` into a `Credit`, change
+changed. Without immutability, code could turn a `DEBIT` into a `CREDIT`, change
 `100` to `1`, or move an entry to another account and silently rewrite history.
 
 ```js
@@ -392,15 +911,15 @@ The transfer controller or service follows this ten-step process:
    hardcoded balance field.
 5. **Check sufficient funds and create the transaction.** Reject the request if
    User A's calculated balance is less than the transfer amount. Otherwise,
-   create the transaction document with status `Pending`.
+   create the transaction document with status `PENDING`.
 6. **Create the sender debit entry.** Inside an atomic MongoDB transaction,
-   append User A's immutable `Debit` entry for `100`. This ledger entry is the
+   append User A's immutable `DEBIT` entry for `100`. This ledger entry is the
    outgoing balance effect; no account balance property is directly reduced.
 7. **Create the receiver credit entry.** In the same MongoDB transaction,
-   append User B's immutable `Credit` entry for `100`. This is the incoming
+   append User B's immutable `CREDIT` entry for `100`. This is the incoming
    balance effect, linked to the same transaction ID.
 8. **Mark the transaction completed.** Change only the transaction lifecycle
-   status from `Pending` to `Completed`. The immutable ledger entries remain
+   status from `PENDING` to `COMPLETED`. The immutable ledger entries remain
    unchanged.
 9. **Commit the MongoDB session.** Commit the debit, credit, and completion
    together. If any database operation fails, abort the session and roll back
@@ -414,10 +933,95 @@ Steps 6–9 form the atomic financial unit:
 
 ```text
 Begin MongoDB transaction
-  -> append sender Debit
-  -> append receiver Credit
-  -> mark transaction Completed
+  -> append sender DEBIT
+  -> append receiver CREDIT
+  -> mark transaction COMPLETED
 Commit
+```
+
+### Why Create a MongoDB Session?
+
+```js
+const session = await mongoose.startSession();
+session.startTransaction();
+```
+
+A session provides the context that connects several MongoDB operations to the
+same database transaction. Without a shared session, saving the transaction,
+debit, and credit would be three independent writes:
+
+```text
+Transaction saved       -> succeeds
+Sender Debit saved      -> succeeds
+Receiver Credit saved   -> fails
+```
+
+That failure would leave a one-sided transfer. With one session, MongoDB can
+commit all related writes together or abort all of them together:
+
+```text
+Shared session
+  |-- save transaction as PENDING
+  |-- save sender Debit
+  |-- save receiver Credit
+  `-- update transaction to COMPLETED
+
+All succeed -> commitTransaction()
+Any fails   -> abortTransaction()
+```
+
+Starting a session is not enough by itself. Every operation that belongs to the
+atomic unit must receive the same session:
+
+```js
+await transaction.save({ session });
+await debitLedger.save({ session });
+await creditLedger.save({ session });
+await transaction.save({ session });
+```
+
+After all database operations succeed:
+
+```js
+await session.commitTransaction();
+```
+
+On failure:
+
+```js
+await session.abortTransaction();
+```
+
+Always release the session afterward:
+
+```js
+finally {
+    await session.endSession();
+}
+```
+
+The MongoDB transaction is used for **atomicity**, not because it is cheaper
+than locking. Multi-document transactions add work and use MongoDB's locking
+and concurrency-control mechanisms internally.
+
+The session also does not automatically prevent this race:
+
+```text
+Sender balance = 100
+Transfer A reads 100 and tries to spend 80
+Transfer B reads 100 and tries to spend 80
+```
+
+Both requests may initially see sufficient funds. Preventing that requires an
+additional same-sender concurrency strategy, such as an atomic account-version
+update, an atomic cached available-balance condition, or serialized processing
+per account.
+
+The correct responsibilities are:
+
+```text
+MongoDB session/transaction -> prevents partial debit and credit writes
+Concurrency control         -> prevents simultaneous overspending
 ```
 
 Email and notification work deliberately stays outside the database

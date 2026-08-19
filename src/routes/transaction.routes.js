@@ -1,11 +1,20 @@
 import express from "express";
-import {createTransaction} from "../controllers/transaction.controller.js";
-import authMiddleware from "../middlewares/auth.middleware.js";
-import accountOwnerMiddleware from "../middlewares/accountOwner.middleware.js";
+import { createTransaction } from "../controllers/transaction.controller.js";
+import { authenticateUser } from "../middleware/authmiddleware.js";
+import {authSystemUserMiddleware} from "../middleware/authmiddleware.js";
+import {createInitialFundingTransaction} from "../controllers/transaction.controller.js";
+
+
 
 const transactionRouter = express.Router();
 // Post /api/transaction
 // Create a new transaction
-transactionRouter.post("/",authMiddleware,accountOwnerMiddleware,createTransaction);
+transactionRouter.post("/", authenticateUser, createTransaction);
+
+// POST api/transactions/system/initial-funding
+// Create a initial funding transaction
+transactionRouter.post("/system/initial-funding", authSystemUserMiddleware, createInitialFundingTransaction);
+
+//we need system user middleware also which only allow system users
 
 export default transactionRouter;

@@ -73,4 +73,4 @@ async function sendTransactionFailureEmail(userEmail, name,toAccount, amount,) {
 
     return sendEmail({ to: userEmail, subject, text, html });
 }
-export default { sendEmail, sendRegistrationEmail, sendTransactionEmail, sendTransactionFailureEmail };
+export { sendEmail, sendRegistrationEmail, sendTransactionEmail, sendTransactionFailureEmail };

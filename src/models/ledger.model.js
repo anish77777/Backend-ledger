@@ -23,7 +23,7 @@ amount:{
 type:{
     type: String,
     enum: {
-        values: ["Credit", "Debit"],
+        values: ["CREDIT", "DEBIT"],
         message: "{VALUE} is not a valid type"
     },
     required: [true, "Type is required"],
