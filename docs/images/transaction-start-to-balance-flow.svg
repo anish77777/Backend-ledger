@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="780" viewBox="0 0 1280 780" role="img" aria-labelledby="title desc">
+  <title id="title">Backend Ledger transaction flow from setup to balance</title>
+  <desc id="desc">End-to-end ledger flow showing system funding, user transfer, ledger entries, and balance calculation.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#0f172a" flood-opacity="0.12"/>
+    </filter>
+    <style>
+      .bg { fill: #f8fafc; }
+      .title { font: 700 34px Arial, sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 18px Arial, sans-serif; fill: #475569; }
+      .lane-title { font: 700 18px Arial, sans-serif; fill: #0f172a; }
+      .box { fill: #ffffff; stroke: #cbd5e1; stroke-width: 2; rx: 16; filter: url(#shadow); }
+      .box-system { fill: #eef6ff; stroke: #60a5fa; }
+      .box-user { fill: #f0fdf4; stroke: #4ade80; }
+      .box-ledger { fill: #fff7ed; stroke: #fb923c; }
+      .box-balance { fill: #fdf2f8; stroke: #f472b6; }
+      .step { font: 700 14px Arial, sans-serif; fill: #2563eb; }
+      .label { font: 700 20px Arial, sans-serif; fill: #111827; }
+      .small { font: 400 15px Arial, sans-serif; fill: #334155; }
+      .mono { font: 400 14px Consolas, monospace; fill: #334155; }
+      .arrow { stroke: #334155; stroke-width: 3; fill: none; marker-end: url(#arrow); }
+      .dashed { stroke-dasharray: 8 8; }
+      .amount-credit { fill: #15803d; font: 700 17px Arial, sans-serif; }
+      .amount-debit { fill: #b91c1c; font: 700 17px Arial, sans-serif; }
+      .note { font: 700 16px Arial, sans-serif; fill: #0f172a; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="1280" height="780"/>
+  <text x="64" y="62" class="title">Backend Ledger: Transaction From Start To Balance</text>
+  <text x="64" y="92" class="subtitle">System funding creates the first balance, normal transfer moves money between user accounts, and balance is calculated from ledger entries.</text>
+
+  <text x="80" y="142" class="lane-title">System setup</text>
+  <text x="470" y="142" class="lane-title">Initial funding</text>
+  <text x="835" y="142" class="lane-title">User transfer</text>
+  <text x="1075" y="142" class="lane-title">Balance read</text>
+
+  <rect x="58" y="165" width="260" height="126" class="box box-system"/>
+  <text x="82" y="196" class="step">STEP 1</text>
+  <text x="82" y="226" class="label">System user</text>
+  <text x="82" y="254" class="small">Login as system@example.com</text>
+  <text x="82" y="276" class="mono">isSystemUser: true</text>
+
+  <rect x="58" y="335" width="260" height="126" class="box box-system"/>
+  <text x="82" y="366" class="step">STEP 2</text>
+  <text x="82" y="396" class="label">System account</text>
+  <text x="82" y="424" class="small">One active INR funding source</text>
+  <text x="82" y="446" class="mono">6a85d64d...</text>
+
+  <rect x="415" y="165" width="300" height="126" class="box box-ledger"/>
+  <text x="439" y="196" class="step">STEP 3</text>
+  <text x="439" y="226" class="label">Initial funding API</text>
+  <text x="439" y="254" class="mono">POST /api/transaction/system/initial-funding</text>
+  <text x="439" y="276" class="small">Body has toAccount, amount, idempotencyKey</text>
+
+  <rect x="415" y="335" width="300" height="150" class="box box-ledger"/>
+  <text x="439" y="366" class="step">STEP 4</text>
+  <text x="439" y="396" class="label">Ledger entries</text>
+  <text x="439" y="426" class="amount-debit">System account: DEBIT 5000</text>
+  <text x="439" y="454" class="amount-credit">User 1 account: CREDIT 5000</text>
+
+  <rect x="790" y="165" width="300" height="126" class="box box-user"/>
+  <text x="814" y="196" class="step">STEP 5</text>
+  <text x="814" y="226" class="label">Normal transfer API</text>
+  <text x="814" y="254" class="mono">POST /api/transaction</text>
+  <text x="814" y="276" class="small">User 1 sends 1000 to User 2</text>
+
+  <rect x="790" y="335" width="300" height="150" class="box box-user"/>
+  <text x="814" y="366" class="step">STEP 6</text>
+  <text x="814" y="396" class="label">Ledger entries</text>
+  <text x="814" y="426" class="amount-debit">User 1 account: DEBIT 1000</text>
+  <text x="814" y="454" class="amount-credit">User 2 account: CREDIT 1000</text>
+
+  <rect x="1030" y="540" width="190" height="126" class="box box-balance"/>
+  <text x="1054" y="571" class="step">STEP 7</text>
+  <text x="1054" y="601" class="label">Get balance</text>
+  <text x="1054" y="629" class="mono">GET /api/account/balance/:id</text>
+  <text x="1054" y="651" class="amount-credit">User 1 = 4000 INR</text>
+
+  <rect x="58" y="555" width="650" height="126" class="box"/>
+  <text x="82" y="588" class="note">Important rule</text>
+  <text x="82" y="620" class="small">Account documents do not store balance. Balance is calculated from immutable ledger rows:</text>
+  <text x="82" y="650" class="mono">balance = total CREDIT - total DEBIT</text>
+
+  <path class="arrow" d="M 318 228 H 415"/>
+  <path class="arrow" d="M 565 291 V 335"/>
+  <path class="arrow" d="M 715 410 H 790"/>
+  <path class="arrow" d="M 940 291 V 335"/>
+  <path class="arrow" d="M 1090 410 C 1170 430 1190 500 1130 540"/>
+  <path class="arrow dashed" d="M 318 398 C 360 398 370 228 415 228"/>
+
+  <text x="340" y="214" class="small">authorized request</text>
+  <text x="595" y="324" class="small">same MongoDB session</text>
+  <text x="726" y="394" class="small">then transfer</text>
+  <text x="968" y="324" class="small">same transaction id</text>
+</svg>

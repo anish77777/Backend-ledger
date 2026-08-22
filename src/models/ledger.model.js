@@ -40,8 +40,7 @@ function preventLedgerModification(){
     throw new Error("Ledger cannot be modified");
 }
 
-// since its immutable we dont need to prevent save also but just to be safe we are preventing it
-ledgerSchema.pre("save", preventLedgerModification);
+// New ledger entries are allowed; existing financial facts remain immutable.
 ledgerSchema.pre("update", preventLedgerModification);
 ledgerSchema.pre("updateOne", preventLedgerModification);
 ledgerSchema.pre("delete", preventLedgerModification);

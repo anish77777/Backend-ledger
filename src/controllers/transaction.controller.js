@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import transactionModel from "../models/transaction.model.js";
 import ledgerModel from "../models/ledger.model.js";
 import {
@@ -45,19 +46,19 @@ const createTransaction = async (req, res) => {
     idempotencyKey: idempotencyKey,
   });
   if (isTransactionAlreadyExists) {
-    if (isTransactionAlreadyExists.status === "Completed") {
+    if (isTransactionAlreadyExists.status === "COMPLETED") {
       res.status(400).json({ message: "Transaction already completed" });
       return;
     }
-    if (isTransactionAlreadyExists.status === "Failed") {
+    if (isTransactionAlreadyExists.status === "FAILED") {
       res.status(400).json({ message: "Transaction already failed" });
       return;
     }
-    if (isTransactionAlreadyExists.status === "Pending") {
+    if (isTransactionAlreadyExists.status === "PENDING") {
       res.status(400).json({ message: "Transaction already pending" });
       return;
     }
-    if (isTransactionAlreadyExists.status === "Reversed") {
+    if (isTransactionAlreadyExists.status === "REVERSED") {
       res.status(400).json({ message: "Transaction already reversed" });
       return;
     }
@@ -106,57 +107,81 @@ const createTransaction = async (req, res) => {
   // this session must be passed to every database write (not just one)
   // separate concurrency control is still needed to prevent simultaneous overspending by one sender (i e multiple write)
   const session = await mongoose.startSession();
-  session.startTransaction();
+  let transaction;
 
-  const transaction = new transactionModel(
-    {
-      fromAccount,
-      toAccount,
+  try {
+    session.startTransaction();
+
+    transaction = new transactionModel({
+      fromAccount: fromUserAccountDoc._id,
+      toAccount: toUserAccountDoc._id,
       amount,
       idempotencyKey,
       status: "PENDING",
-    },
-    { session },
-  );
-  // Pass session to the transaction to link it with the session
-  // we will also pass session to the ledger model save method to link it with the session
+    });
 
-  // inside db transaction
+    // Save the PENDING transaction first so ledger entries can reference its _id.
+    await transaction.save({ session });
 
-  // step 6 update balance of sender from fromAccount
-  // that is debit ledger entry
-  const debitLedgerEntry = await ledgerModel.create([{
-    account: fromAccount,
-    transaction: transaction._id,
-    amount: amount,
-    type: "DEBIT",
-  }],{session});
-  // step 7 update balance of receiver to toAccount
-  // thius is credit ledger entry
-  const creditLedger = await ledgerModel.create([{
-    account: toAccount,
-    transaction: transaction._id,
-    amount: amount,
-    type: "CREDIT",
-  }],{session});
-  // step 8 mark transaction status completed
-  transaction.status = "COMPLETED";
-  await transaction.save({session});
-  // step 9 commit mongodb session
-  await session.commitTransaction();
-  // step 10 send email or notification
-  await sendTransactionEmail(
-    req.user.email,
-    req.user.name,
-    amount,
-    toUserAccountDoc.userEmail,
-  );
-//   req.user.email we receive that from middleware
-  res.status(200).json({ message: "Transaction completed successfully"
-    ,transaction
+    // step 6 update balance of sender from fromAccount
+    // that is debit ledger entry
+    await ledgerModel.create([{
+      account: fromUserAccountDoc._id,
+      transaction: transaction._id,
+      amount,
+      type: "DEBIT",
+    }], { session });
 
-   });
+    // step 7 update balance of receiver to toAccount
+    // this is credit ledger entry
+    await ledgerModel.create([{
+      account: toUserAccountDoc._id,
+      transaction: transaction._id,
+      amount,
+      type: "CREDIT",
+    }], { session });
+
+    // step 8 mark transaction status completed
+    transaction.status = "COMPLETED";
+    await transaction.save({ session });
+
+    // step 9 commit mongodb session
+    await session.commitTransaction();
+  } catch (error) {
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
+
+    return res.status(500).json({
+      message: "Transaction failed",
+      error: error.message,
+    });
+  } finally {
+    await session.endSession();
+  }
+
+  // step 10 send email or notification after the DB transaction is finished.
+  // Email failure must not abort an already committed money transfer.
+  try {
+    await sendTransactionEmail(
+      req.user.email,
+      req.user.name,
+      amount,
+      toUserAccountDoc._id,
+    );
+  } catch (error) {
+    console.error("Transaction email failed:", error.message);
+  }
+
+  return res.status(200).json({
+    message: "Transaction completed successfully",
+    transaction,
+  });
 };
+
+
+// Only an authenticated system user can create an initial-funding transaction.
+// Funds move from the system user's account to the requested destination account.
 
 async function createInitialFundingTransaction(req, res) {
  const {toAccount,amount,idempotencyKey} = req.body;
@@ -171,48 +196,69 @@ async function createInitialFundingTransaction(req, res) {
     res.status(404).json({ message: "Account not found" });
     return;
  }
-// if any system account is deleted then it will not be found
-// req.user.id from middleware, this id is for system account for system users
- const fromUserAccountDoc = await accountModel.findOne({ _id: req.user.id });
- if (!fromUserAccountDoc) {
-    res.status(404).json({ message: "Account not found" });
+// The authenticated system user authorizes the operation. The destination
+// currency determines which of that system user's accounts funds it.
+ const systemAccountDoc = await accountModel.findOne({
+    user: req.user._id,
+    currency: toUserAccountDoc.currency,
+    status: "Active",
+ });
+ if (!systemAccountDoc) {
+    res.status(404).json({
+      message: `Active system account not found for ${toUserAccountDoc.currency}`,
+    });
     return;
  }
 
  const session = await mongoose.startSession();
- session.startTransaction();
 
- const transaction = new transactionModel({
-    fromAccount:fromUserAccountDoc._id,
-    toAccount:toUserAccountDoc._id,
-    amount:amount,
-    idempotencyKey:idempotencyKey,
-    status:"PENDING",
- },
- {session}
- );
-//  now we need to debit the system account
- const debitLedgerEntry = await ledgerModel.create([{
-    account: fromUserAccountDoc._id,
-    transaction: transaction._id,
-    amount: amount,
-    type: "DEBIT",
- }],
- {session}
- );
- // credit the user account
- const creditLedger = await ledgerModel.create([{
-    account: toUserAccountDoc._id,
-    transaction: transaction._id,
-    amount: amount,
-    type: "CREDIT",
- }],
- {session}
- );
- transaction.status = "COMPLETED";
- await transaction.save({session});
- await session.commitTransaction();
- res.status(200).json({ message: "Transaction completed successfully",transaction });
+ try {
+    session.startTransaction();
+
+    const transaction = new transactionModel({
+      fromAccount: systemAccountDoc._id,
+      toAccount: toUserAccountDoc._id,
+      amount,
+      idempotencyKey,
+      status: "PENDING",
+    });
+
+    // Save the PENDING transaction in the same MongoDB session before its
+    // _id is referenced by the ledger entries.
+    await transaction.save({ session });
+
+    await ledgerModel.create([{
+      account: systemAccountDoc._id,
+      transaction: transaction._id,
+      amount,
+      type: "DEBIT",
+    }], { session });
+
+    await ledgerModel.create([{
+      account: toUserAccountDoc._id,
+      transaction: transaction._id,
+      amount,
+      type: "CREDIT",
+    }], { session });
+
+    transaction.status = "COMPLETED";
+    await transaction.save({ session });
+    await session.commitTransaction();
+
+    return res.status(200).json({
+      message: "Transaction completed successfully",
+      transaction,
+    });
+ } catch (error) {
+    await session.abortTransaction();
+
+    return res.status(500).json({
+      message: "Initial funding transaction failed",
+      error: error.message,
+    });
+ } finally {
+    await session.endSession();
+ }
  
 
 

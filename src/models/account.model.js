@@ -34,14 +34,14 @@ accountSchema.methods.getBalance = async function () {
         {$group:{_id:null,
             totalDebit:{ $sum: {
                 $cond:[
-                    { $eq: ["$type", "Debit"] },
+                    { $eq: ["$type", "DEBIT"] },
                     "$amount",
                     0
                 ]
             } },
             totalCredit:{ $sum: {
                 $cond:[
-                    { $eq: ["$type", "Credit"] },
+                    { $eq: ["$type", "CREDIT"] },
                     "$amount",
                     0
                 ]

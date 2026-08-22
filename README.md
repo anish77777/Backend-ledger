@@ -582,13 +582,20 @@ The authenticated transfer route is mounted at:
 `POST /api/transaction`
 
 The transfer controllers are currently under development. They contain the main
-ledger flow, but error rollback/session cleanup, idempotency handling, and
-same-sender concurrency protection still need to be completed before they
-should be treated as production-ready. The controller also needs to import
-Mongoose before calling `mongoose.startSession()`.
+ledger flow and now save the `PENDING` transaction before creating ledger
+entries, so ledger rows can safely reference `transaction._id`. The controllers
+also use MongoDB sessions with abort/end cleanup. Idempotency handling, positive
+amount validation, and same-sender concurrency protection still need to be
+completed before they should be treated as production-ready.
 
-The current balance method must update its type comparisons to the uppercase
-`CREDIT`/`DEBIT` enum before transfers can calculate existing balances correctly.
+The balance method compares ledger entry types using the uppercase
+`CREDIT`/`DEBIT` enum, matching the ledger model.
+
+The tested end-to-end flow is shown below: create users and accounts, fund User
+1 from the system account, transfer from User 1 to User 2, then read balance
+from ledger entries.
+
+![End-to-end transaction flow from setup to balance](docs/images/transaction-start-to-balance-flow.svg)
 
 ![Ten-step transfer transaction process](docs/images/transaction-10-step-flow.png)
 
@@ -624,24 +631,56 @@ The current controller:
 
 1. Requires `toAccount`, `amount`, and `idempotencyKey`.
 2. Loads the destination account.
-3. Tries to load the system funding account.
+3. Uses the destination currency to find an active account belonging to the
+   authenticated system user.
 4. Starts a MongoDB session and transaction.
 5. Creates a `PENDING` transaction from the system account to the destination.
 6. Appends a `DEBIT` entry for the system account and a `CREDIT` entry for the
    destination account.
 7. Changes the transaction status to `COMPLETED` and commits the session.
 
-The system user and system account are different records. `req.user.id` is the
-authenticated User document ID, but the current controller searches for an
-Account whose `_id` equals that User ID. Unless those IDs were deliberately made
-the same, the system account lookup will fail. The controller should instead
-find the system account by its `user` reference (and, when relevant, currency),
-or store an explicit system-account ID in trusted configuration.
+The system user authorizes the operation, while a system account provides the
+accounting source. The client does not supply `fromAccount`. Instead, the server
+selects an active account owned by the authenticated system user whose currency
+matches the destination account. This supports one system user owning separate
+funding accounts for currencies such as INR and USD. The design assumes only one
+active system account per currency.
 
-The endpoint does not yet check whether its `idempotencyKey` already exists,
-validate that `amount` is positive, abort/end the session on failure, or protect
-against concurrent duplicate funding. These safeguards are required before
-production use.
+This assumption matters because the controller currently uses `findOne()`:
+
+```js
+const systemAccountDoc = await accountModel.findOne({
+  user: req.user._id,
+  currency: toUserAccountDoc.currency,
+  status: "Active",
+});
+```
+
+If the same system user has multiple active INR accounts, MongoDB can return any
+one matching account, so the debit source becomes ambiguous. During development,
+keep only one active INR system account. For example, keep
+`6a85d64d9eb40891bdc1ecd0` active and change test duplicates such as
+`6a86bc9fc5a2b6c49df257c7` and `6a86bcd3c5a2b6c49df257c8` to `Closed` or
+`Frozen`.
+
+In other words, this endpoint is not "system user to system user account." The
+system user is the trusted actor, the system account is the source account, and
+`toAccount` is the requested destination account. That destination account can
+belong to a normal user. For example, when the authenticated system user owns
+system account `6a85d64d9eb40891bdc1ecd0` and the request body contains
+`"toAccount": "6a7ae02391ee3fdfbedcf4fb"`, the saved transaction should use:
+
+```json
+{
+  "fromAccount": "6a85d64d9eb40891bdc1ecd0",
+  "toAccount": "6a7ae02391ee3fdfbedcf4fb"
+}
+```
+
+The endpoint now aborts the MongoDB transaction on failure and always ends the
+session. It does not yet check whether its `idempotencyKey` already exists,
+validate that `amount` is positive, or protect against concurrent duplicate
+funding. These remaining safeguards are required before production use.
 
 ### Transaction Model: One Record for the Transfer
 
@@ -674,6 +713,32 @@ Create this transaction record in the transfer controller or transfer service,
 inside the same MongoDB database transaction used to write the ledger entries.
 The transaction document tracks the business operation; it is not an account
 balance and it does not replace the ledger.
+
+Changing one transaction from `PENDING` to `COMPLETED` does not create an
+idempotency conflict because it is still the same MongoDB document:
+
+```text
+Transaction A
+idempotencyKey: "transfer-user1-to-user2-001"
+status: "PENDING"
+
+same Transaction A later becomes:
+idempotencyKey: "transfer-user1-to-user2-001"
+status: "COMPLETED"
+```
+
+A conflict happens only when another request tries to create a second transaction
+document with the same `idempotencyKey`:
+
+```text
+Transaction A -> idempotencyKey: "transfer-user1-to-user2-001"
+Transaction B -> idempotencyKey: "transfer-user1-to-user2-001"
+```
+
+That second insert violates the unique idempotency-key index and MongoDB raises
+a duplicate-key error such as `E11000 duplicate key error`. The code should catch
+that error and return a friendly duplicate/idempotency response instead of a raw
+`500` response.
 
 ### Ledger Model: Incoming and Outgoing Entries
 
@@ -870,12 +935,10 @@ For example, never edit an incorrect `Debit 100`. Create a compensating
 `Credit 100`, link the correction through the appropriate transaction record,
 and then create the correct entry. This keeps the complete audit history.
 
-Important: the current `pre("save")` hook throws for both new and existing
-documents, so it also prevents the first creation of a ledger entry. To keep
-the ledger append-only, allow the initial insert and block update, replacement,
-and deletion operations. Also remember that `immutable: true` is a Mongoose
-application rule; database permissions are still needed if other applications
-can write directly to MongoDB.
+New ledger inserts are allowed because the model does not block the `save` hook.
+Update, replacement, and deletion operations remain blocked, while each financial
+field also uses `immutable: true`. Database permissions are still needed if
+other applications can write directly to MongoDB.
 
 The compound unique index adds another protection:
 
@@ -1050,9 +1113,32 @@ retried, a process fails halfway, or concurrent transfers occur. A cached
 balance can be added later for performance, but it must be updated atomically
 with the ledger and must always be rebuildable from ledger entries.
 
-The planned balance endpoint is:
+The current balance endpoint is:
 
-`GET /api/transactions/accounts/:accountId/balance`
+`GET /api/account/balance/:accountId`
+
+The response returns the account document and the calculated balance separately.
+The account document itself does not store a `balance` field:
+
+```json
+{
+  "account": {
+    "_id": "6a86c28aebd88ed052d6b526",
+    "user": "6a86c277ebd88ed052d6b525",
+    "status": "Active",
+    "currency": "INR"
+  },
+  "message": "Account balance fetched successfully",
+  "balance": 4000
+}
+```
+
+This tested result came from funding User 1 with `5000` and then transferring
+`1000` from User 1 to User 2:
+
+```text
+5000 - 1000 = 4000
+```
 
 ### Why the Transaction Indexes Exist
 
@@ -1062,8 +1148,10 @@ transactionSchema.index({ fromAccount: 1 });
 transactionSchema.index({ toAccount: 1 });
 ```
 
-- The unique idempotency-key index prevents two transactions from using the
-  same key, even when identical HTTP requests arrive together.
+- The unique idempotency-key index prevents two transaction documents from using
+  the same key, even when identical HTTP requests arrive together. Updating the
+  same document from `PENDING` to `COMPLETED` is allowed; inserting a second
+  document with the same key is not.
 - The `fromAccount` index speeds up sent-transaction history ordered newest
   first.
 - The `toAccount` index speeds up received-transaction history ordered newest
