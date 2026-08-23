@@ -1,4 +1,5 @@
 import userModel from "../models/user.model.js";
+import tokenBlackListModel from "../models/blackList.model.js";
 import jwt from "jsonwebtoken";
 import {sendRegistrationEmail} from "../services/email.service.js";
 
@@ -96,7 +97,39 @@ const userLoginController = async (req, res) => {
     }
 }
 
+
+//Logout User Controller
+const userLogoutController = async (req, res) => {
+    try {
+        const token = req.cookies.token || req.headers.authorization?.split(" ")[1];
+        if (!token) {
+            return res.status(400).json({
+                message: "No token found",
+            });
+        }
+        // clearCookie() only removes the token from this browser/Postman cookie jar.
+        // A JWT is stateless, so the same token can still be reused until it expires
+        // if someone copied it into an Authorization header. Saving it in the
+        // blacklist lets auth middleware reject the token server-side after logout.
+        const blackListedToken = new tokenBlackListModel({
+            token,
+        });
+        await blackListedToken.save();
+        res.clearCookie("token");
+        res.status(200).json({
+            message: "User logged out successfully",
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Error: Server error",
+            error: error.message,
+        });
+    }
+}
+
+
 export {
     userRegisterController,
     userLoginController,
+    userLogoutController,
 };

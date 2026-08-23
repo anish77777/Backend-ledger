@@ -1227,6 +1227,59 @@ The intended cookie settings are `httpOnly`, `secure`, `sameSite: "strict"`,
 and a one-day expiration. A `secure` cookie is sent only over HTTPS, so local
 HTTP development normally needs environment-based cookie configuration.
 
+### Logout and Token Blacklist
+
+`POST /api/auth/logout`
+
+Logout reads the JWT from the `token` cookie or from an `Authorization` header,
+saves it in the token blacklist collection, then clears the cookie:
+
+```js
+const token = req.cookies.token || req.headers.authorization?.split(" ")[1];
+
+const blackListedToken = new tokenBlackListModel({ token });
+await blackListedToken.save();
+
+res.clearCookie("token");
+```
+
+`res.clearCookie("token")` is not enough by itself. It only removes the cookie
+from the current browser or Postman cookie jar. A JWT is stateless, so the same
+token can still be reused until it expires if someone copied it into an
+`Authorization: Bearer <token>` header.
+
+The blacklist makes logout server-side. After logout, protected middleware checks
+whether the submitted token exists in the blacklist before trusting it:
+
+```js
+const isBlacklisted = await tokenBlackListModel.findOne({ token });
+if (isBlacklisted) {
+    return res.status(401).json({
+        success: false,
+        message: "Unauthorized: token is blacklisted",
+    });
+}
+```
+
+Expected response when a logged-out token is reused:
+
+```json
+{
+  "success": false,
+  "message": "Unauthorized: token is blacklisted"
+}
+```
+
+The blacklist model uses a TTL index on `blackListedAt`, so logout tokens are
+removed after roughly the same lifetime as the one-day JWT:
+
+```js
+tokenBlackListSchema.index(
+  { blackListedAt: 1 },
+  { expireAfterSeconds: 24 * 60 * 60 }
+);
+```
+
 ## Local Setup
 
 Requirements:
